@@ -84,19 +84,31 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Minimal GitHub client: waits out primary and secondary rate limits and retries. */
 function createClient({ token, fetchImpl = fetch, log = console.error, sleepImpl = sleep, maxRetries = 8 }) {
+  const backoff = (attempt) => Math.min(60000, 1000 * 2 ** attempt);
+
   async function request(method, url, body) {
     for (let attempt = 0; ; attempt++) {
-      const res = await fetchImpl(url.startsWith('http') ? url : `https://api.github.com/${url}`, {
-        method,
-        headers: {
-          Accept: 'application/vnd.github+json',
-          Authorization: `Bearer ${token}`,
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'delete-tag-and-release-cleanup',
-          ...(body ? { 'Content-Type': 'application/json' } : {}),
-        },
-        body: body ? JSON.stringify(body) : undefined,
-      });
+      let res;
+      try {
+        res = await fetchImpl(url.startsWith('http') ? url : `https://api.github.com/${url}`, {
+          method,
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${token}`,
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'delete-tag-and-release-cleanup',
+            ...(body ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+      } catch (e) {
+        // Network error (reset connection, DNS, timeout). Deletes are safe to repeat: a
+        // second delete of something already gone counts as done.
+        if (attempt >= maxRetries) throw e;
+        log(`⏳ ${e.message} for ${method} ${url}; retrying in ${backoff(attempt) / 1000}s`);
+        await sleepImpl(backoff(attempt));
+        continue;
+      }
       const wait = await rateLimitWait(res);
       if (wait !== null && attempt < maxRetries) {
         log(`⏳ rate limited (HTTP ${res.status}); waiting ${Math.ceil(wait / 1000)}s`);
@@ -104,9 +116,8 @@ function createClient({ token, fetchImpl = fetch, log = console.error, sleepImpl
         continue;
       }
       if (res.status >= 500 && attempt < maxRetries) {
-        const backoff = Math.min(60000, 1000 * 2 ** attempt);
-        log(`⏳ HTTP ${res.status} for ${method} ${url}; retrying in ${backoff / 1000}s`);
-        await sleepImpl(backoff);
+        log(`⏳ HTTP ${res.status} for ${method} ${url}; retrying in ${backoff(attempt) / 1000}s`);
+        await sleepImpl(backoff(attempt));
         continue;
       }
       return res;
@@ -126,19 +137,36 @@ function createClient({ token, fetchImpl = fetch, log = console.error, sleepImpl
     return null;
   }
 
+  // Sends a read and parses its JSON body. GitHub sometimes answers 200 with an empty or
+  // cut-off body (seen while listing thousands of tags); that read is sent again.
+  async function read(method, url, body) {
+    for (let attempt = 0; ; attempt++) {
+      const res = await request(method, url, body);
+      if (!res.ok) throw new Error(`${method} ${url}: HTTP ${res.status} ${await res.text()}`);
+      let text = '';
+      try {
+        text = await res.text();
+        return { res, data: JSON.parse(text) };
+      } catch (e) {
+        if (attempt >= maxRetries) {
+          throw new Error(`${method} ${url}: unreadable response (${text.length} bytes): ${e.message}`);
+        }
+        log(`⏳ unreadable response (${text.length} bytes) for ${method} ${url}; retrying in ${backoff(attempt) / 1000}s`);
+        await sleepImpl(backoff(attempt));
+      }
+    }
+  }
+
   async function json(method, url, body) {
-    const res = await request(method, url, body);
-    if (!res.ok) throw new Error(`${method} ${url}: HTTP ${res.status} ${await res.text()}`);
-    return res.json();
+    return (await read(method, url, body)).data;
   }
 
   async function paginate(url) {
     const out = [];
     let next = url;
     while (next) {
-      const res = await request('GET', next);
-      if (!res.ok) throw new Error(`GET ${next}: HTTP ${res.status} ${await res.text()}`);
-      out.push(...(await res.json()));
+      const { res, data } = await read('GET', next);
+      out.push(...data);
       const link = res.headers.get('link') || '';
       const m = /<([^>]+)>;\s*rel="next"/.exec(link);
       next = m ? m[1] : null;
