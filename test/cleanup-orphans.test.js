@@ -180,7 +180,7 @@ test('resumes without errors when releases and tags were already deleted', async
     { tag: 'v1.0.0-gone.2', releaseId: null },
   ];
   const s = await deleteOrphans(gh, 'q4mobile/example', stale, { delayMs: 0, log: () => {} });
-  assert.deepEqual(s, { releasesDeleted: 0, releasesGone: 1, tagsDeleted: 0, tagsGone: 2, failed: 0 });
+  assert.deepEqual(s, { releasesDeleted: 0, releasesGone: 1, tagsDeleted: 0, tagsGone: 2, failed: 0, stopped: false });
 });
 
 test('keeps the tag when its release cannot be deleted', async () => {
@@ -219,7 +219,37 @@ test('the client waits out a rate limit and retries', async () => {
   assert.equal(waits.length, 3);
   assert.ok(waits[0] > 1000 && waits[0] <= 7000);
   assert.equal(waits[1], 3000);
-  assert.equal(waits[2], 60000);
+  assert.equal(waits[2], 240000); // third try: 60s doubled twice
+});
+
+test('a secondary limit without headers backs off exponentially, up to 15 minutes', async () => {
+  const waits = [];
+  const limited = () => ({ status: 403, ok: false, headers: new Map(), clone() { return this; }, text: async () => 'secondary rate limit' });
+  const responses = [...Array.from({ length: 6 }, limited), { status: 204, ok: true, headers: new Map() }];
+  const gh = createClient({ token: 't', fetchImpl: async () => responses.shift(), sleepImpl: async (ms) => waits.push(ms), log: () => {} });
+  assert.equal((await gh.request('DELETE', 'repos/o/r/releases/1')).status, 204);
+  assert.deepEqual(waits, [60000, 120000, 240000, 480000, 900000, 900000]);
+});
+
+test('a delete still rate limited after the retries stops the run; a re-run resumes', async () => {
+  const gh = fakeGitHub(fixture());
+  const request = gh.request;
+  let limited = true;
+  gh.request = async (method, url) =>
+    limited && url.endsWith('/releases/11')
+      ? { status: 403, ok: false, headers: new Map(), text: async () => '{"message":"You have exceeded a secondary rate limit"}' }
+      : request(method, url);
+  const q = quiet();
+  const code = await main(['--repo', 'q4mobile/example', '--delete', '--delay-ms', '0'], { gh, now: NOW, ...q });
+  assert.equal(code, 1);
+  assert.ok(q.lines.some((l) => /stopped early on a rate limit/.test(l)));
+  // Stopped at the first orphan: nothing after it was attempted.
+  assert.deepEqual(gh.state.calls.filter((c) => c.startsWith('DELETE')), []);
+  assert.ok(gh.state.tags.has('v1.0.0-hrz-1.1') && gh.state.tags.has('v1.0.0-hrz-1.2'));
+
+  limited = false;
+  assert.equal(await main(['--repo', 'q4mobile/example', '--delete', '--delay-ms', '0'], { gh, now: NOW, ...quiet() }), 0);
+  assert.ok(!gh.state.tags.has('v1.0.0-hrz-1.1') && !gh.state.tags.has('v1.0.0-hrz-1.2'));
 });
 
 test('a plain 403 is returned, not retried', async () => {
@@ -294,6 +324,7 @@ test('the client retries network errors, then gives up', async () => {
 });
 
 test('parseArgs requires --repo and validates options', () => {
+  assert.equal(parseArgs(['--repo', 'o/r']).delayMs, 7500); // ~480 deletes an hour
   assert.throws(() => parseArgs([]), /--repo/);
   assert.throws(() => parseArgs(['--repo', 'o/r', '--older-than', '1m']), /days/);
   assert.throws(() => parseArgs(['--repo', 'o/r', '--bogus']), /unknown/);

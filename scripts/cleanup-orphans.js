@@ -15,7 +15,7 @@
  *
  * Usage:
  *   node scripts/cleanup-orphans.js --repo q4mobile/platform-crm-mfe [--older-than 30d]
- *        [--list orphans.tsv] [--delete [--limit N] [--delay-ms 1000]]
+ *        [--list orphans.tsv] [--delete [--limit N] [--delay-ms 7500]]
  *
  * Auth: GH_TOKEN or GITHUB_TOKEN, else `gh auth token`. Deleting needs contents: write.
  */
@@ -27,6 +27,20 @@ const { prereleaseId } = require(path.join(__dirname, '..', 'prerelease-id.js'))
 
 const TAG_RE = /^v\d+\.\d+\.\d+-(.+)\.\d+$/;
 const DAY_MS = 24 * 60 * 60 * 1000;
+// GitHub's secondary limits allow about 80 deletes a minute and 500 an hour. 7.5s apart is
+// 480 an hour, so a long run stays under both.
+const DEFAULT_DELAY_MS = 7500;
+const MAX_RATE_LIMIT_WAIT_MS = 15 * 60 * 1000;
+
+/** True when GitHub rejected the request for a primary or secondary rate limit. */
+async function isRateLimited(res) {
+  if (res.status === 429) return true;
+  if (res.status !== 403) return false;
+  const h = (n) => res.headers.get(n);
+  if (h('retry-after') || h('x-ratelimit-remaining') === '0') return true;
+  const text = await (res.clone ? res.clone() : res).text().catch(() => '');
+  return /rate limit/i.test(text);
+}
 
 // Lowercase and drop everything but letters and digits: `HRZ-1`, `hrz-1` and `hrz_1` match.
 const looseKey = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -109,7 +123,7 @@ function createClient({ token, fetchImpl = fetch, log = console.error, sleepImpl
         await sleepImpl(backoff(attempt));
         continue;
       }
-      const wait = await rateLimitWait(res);
+      const wait = await rateLimitWait(res, attempt);
       if (wait !== null && attempt < maxRetries) {
         log(`⏳ rate limited (HTTP ${res.status}); waiting ${Math.ceil(wait / 1000)}s`);
         await sleepImpl(wait);
@@ -125,16 +139,15 @@ function createClient({ token, fetchImpl = fetch, log = console.error, sleepImpl
   }
 
   // Returns ms to wait when the response is a rate-limit rejection, else null.
-  async function rateLimitWait(res) {
-    if (res.status !== 403 && res.status !== 429) return null;
+  async function rateLimitWait(res, attempt) {
+    if (!(await isRateLimited(res))) return null;
     const h = (n) => res.headers.get(n);
     if (h('retry-after')) return Number(h('retry-after')) * 1000 + 1000;
     if (h('x-ratelimit-remaining') === '0' && h('x-ratelimit-reset')) {
       return Math.max(0, Number(h('x-ratelimit-reset')) * 1000 - Date.now()) + 1000;
     }
-    const text = await res.clone().text().catch(() => '');
-    if (/rate limit/i.test(text)) return 60000; // secondary limit without headers
-    return null;
+    // Secondary limit without headers: GitHub asks for an exponential backoff.
+    return Math.min(MAX_RATE_LIMIT_WAIT_MS, 60000 * 2 ** attempt);
   }
 
   // Sends a read and parses its JSON body. GitHub sometimes answers 200 with an empty or
@@ -225,13 +238,22 @@ async function listBranches(gh, repo) {
 /**
  * Deletes each orphan's release, then its tag. A 404 (or 422 for a missing ref) means it is
  * already gone. If a release delete fails, its tag is kept so the pair is never split.
+ * A delete that is still rate limited after the client's retries stops the run (stats.stopped),
+ * because every following request would hit the same limit; a re-run resumes.
  */
-async function deleteOrphans(gh, repo, orphans, { delayMs = 1000, log = console.log, sleepImpl = sleep } = {}) {
-  const stats = { releasesDeleted: 0, releasesGone: 0, tagsDeleted: 0, tagsGone: 0, failed: 0 };
+async function deleteOrphans(gh, repo, orphans, { delayMs = DEFAULT_DELAY_MS, log = console.log, sleepImpl = sleep } = {}) {
+  const stats = { releasesDeleted: 0, releasesGone: 0, tagsDeleted: 0, tagsGone: 0, failed: 0, stopped: false };
+  const stop = (prefix, what) => {
+    log(`${prefix} 🛑 still rate limited deleting ${what}; stopping. Re-run later to resume.`);
+    stats.failed++;
+    stats.stopped = true;
+    return stats;
+  };
   for (const [i, o] of orphans.entries()) {
     const prefix = `[${i + 1}/${orphans.length}]`;
     if (o.releaseId !== null) {
       const res = await gh.request('DELETE', `repos/${repo}/releases/${o.releaseId}`);
+      if (await isRateLimited(res)) return stop(prefix, `the release of ${o.tag}`);
       if (res.status === 404) stats.releasesGone++;
       else if (res.ok) stats.releasesDeleted++;
       else {
@@ -242,6 +264,7 @@ async function deleteOrphans(gh, repo, orphans, { delayMs = 1000, log = console.
       await sleepImpl(delayMs);
     }
     const res = await gh.request('DELETE', `repos/${repo}/git/refs/tags/${encodeURIComponent(o.tag)}`);
+    if (await isRateLimited(res)) return stop(prefix, `tag ${o.tag}`);
     // 422 also means a ruleset blocked the delete; only "Reference does not exist" is gone.
     const missingRef = res.status === 422 && /Reference does not exist/i.test(await res.text().catch(() => ''));
     if (res.status === 404 || missingRef) stats.tagsGone++;
@@ -258,7 +281,7 @@ async function deleteOrphans(gh, repo, orphans, { delayMs = 1000, log = console.
 }
 
 function parseArgs(argv) {
-  const opts = { olderThanDays: 30, delete: false, limit: Infinity, delayMs: 1000, list: null, repo: null };
+  const opts = { olderThanDays: 30, delete: false, limit: Infinity, delayMs: DEFAULT_DELAY_MS, list: null, repo: null };
   const value = (i, flag) => {
     if (i >= argv.length) throw new Error(`${flag} needs a value`);
     return argv[i];
@@ -344,6 +367,7 @@ async function main(argv, { gh, now = new Date(), out = console.log, err = conso
     `done: ${s.releasesDeleted} releases and ${s.tagsDeleted} tags deleted, ` +
       `${s.releasesGone} releases and ${s.tagsGone} tags already gone, ${s.failed} failed`,
   );
+  if (s.stopped) out('stopped early on a rate limit: re-run the same command later to resume.');
   return s.failed ? 1 : 0;
 }
 

@@ -71,9 +71,12 @@ A tag `vX.Y.Z-<id>.N` is orphaned when no live branch has prerelease id `<id>` a
 matched with the rule above and also ignoring case and punctuation, so a live branch keeps
 tags created under an older naming rule (`HRZ-1` keeps `v1.0.0-HRZ-1.1`).
 
-Deleting removes the release first, then the tag, and waits `--delay-ms` (default 1000)
-between calls to stay under GitHub's secondary rate limits; it also waits out rate-limit
-responses. A release or tag that is already gone counts as done, so an interrupted run can be
+Deleting removes the release first, then the tag, and waits `--delay-ms` (default 7500)
+between calls. GitHub's secondary rate limits allow about 500 deletes an hour, so a repo with
+thousands of orphans takes many hours (platform-crm-mfe: about 9.5k deletes, about 20 hours);
+use `--limit` to split it into several runs. Rate-limit responses are waited out, backing off
+exponentially; if a delete is still rate limited after that, the run stops and a re-run
+resumes. A release or tag that is already gone counts as done, so an interrupted run can be
 started again. If a release cannot be deleted, its tag is kept.
 
 Needs Node 18+ and a token with `contents: write` (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth
